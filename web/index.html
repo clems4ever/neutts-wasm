@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NeuTTS in the browser</title>
+<style>
+body { margin: 0; font: 15px/1.5 system-ui, sans-serif; background: #f6f7f9; color: #1c1e21; }
+main { max-width: 720px; margin: 0 auto; padding: 24px 16px; }
+textarea { box-sizing: border-box; width: 100%; min-height: 90px; font: inherit; padding: 8px; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 10px 0; }
+button, select { font: inherit; padding: 6px 12px; }
+audio { width: 100%; }
+#status { color: #60646c; }
+.err { color: #c0392b !important; }
+</style>
+</head>
+<body><main>
+<h1>NeuTTS in the browser</h1>
+<div class="row">
+  <label>Threads <select id="threads"></select></label>
+  <button id="load">Load the model</button>
+  <span id="status"></span>
+</div>
+<textarea id="text">Bonjour ! Ceci est une voix de synthèse qui tourne entièrement dans votre navigateur.</textarea>
+<div class="row">
+  <label>Voice <select id="voice" disabled></select></label>
+  <button id="speak" disabled>Speak</button>
+  <span id="stats"></span>
+</div>
+<audio id="audio" controls hidden></audio>
+
+<script>
+const $ = id => document.getElementById(id);
+const base = new URL(".", location.href).href;
+const status = (text, err) => { $("status").textContent = text; $("status").className = err ? "err" : ""; };
+
+const maxThreads = Math.min(6, navigator.hardwareConcurrency || 4);
+for (let n = 1; n <= maxThreads; n++) $("threads").add(new Option(n, n));
+$("threads").value = maxThreads;
+if (!crossOriginIsolated) status("Not cross-origin isolated: serve this page with COOP/COEP headers (python3 serve.py).", true);
+
+function toWav(samples, rate) {
+  const buf = new ArrayBuffer(44 + samples.length * 2), v = new DataView(buf);
+  const w = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  w(0, "RIFF"); v.setUint32(4, 36 + samples.length * 2, true); w(8, "WAVEfmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  w(36, "data"); v.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i++) v.setInt16(44 + 2 * i, Math.max(-1, Math.min(1, samples[i])) * 0x7fff, true);
+  return new Blob([buf], { type: "audio/wav" });
+}
+
+let worker, manifest, pending = {}, nextId = 1;
+
+$("load").onclick = async () => {
+  $("load").disabled = $("threads").disabled = true;
+  manifest = await fetch(base + "manifest.json").then(r => r.json());
+  worker = new Worker(base + "neutts-worker.js");
+  worker.onmessage = ev => {
+    const m = ev.data;
+    if (m.type === "progress") status(m.total > 1 ? `${m.text}: ${(m.done / 1048576).toFixed(0)} / ${(m.total / 1048576).toFixed(0)} MB` : m.text);
+    else if (m.type === "ready") {
+      status(`Loaded in ${(m.loadMs / 1000).toFixed(1)} s. Loading voices…`);
+      for (const v of manifest.voices) worker.postMessage({ type: "voice", name: v.name, url: `${base}voices/${v.name}.mtv`, transcript: v.transcript, lang: v.lang });
+    } else if (m.type === "voice") {
+      const v = manifest.voices.find(x => x.name === m.name);
+      $("voice").add(new Option(`${v.name} (${v.lang})`, v.name));
+      $("voice").disabled = $("speak").disabled = false;
+      status(`Ready: ${$("voice").options.length} voices.`);
+    } else if (m.type === "audio" || (m.type === "error" && pending[m.id])) {
+      pending[m.id](m); delete pending[m.id];
+    } else if (m.type === "error") status(m.text, true);
+  };
+  worker.postMessage({
+    type: "init", base, threads: +$("threads").value,
+    files: { "backbone.gguf": base + "models/neutts-backbone-q8_0.gguf", "decoder.gguf": base + "models/neutts-decoder-q8_0.gguf" },
+    data: manifest.data.map(path => ({ path, url: base + "neutts-data/" + path })),
+  });
+};
+
+$("speak").onclick = () => {
+  const text = $("text").value.trim();
+  if (!text) return;
+  const v = manifest.voices.find(x => x.name === $("voice").value);
+  $("speak").disabled = true; $("stats").textContent = "Generating…";
+  const id = nextId++;
+  pending[id] = m => {
+    $("speak").disabled = false;
+    if (m.type === "error") { $("stats").textContent = m.text; return; }
+    const secs = m.samples.length / m.sampleRate;
+    $("audio").src = URL.createObjectURL(toWav(m.samples, m.sampleRate)); $("audio").hidden = false; $("audio").play();
+    $("stats").textContent = `${secs.toFixed(1)} s of audio in ${(m.genMs / 1000).toFixed(1)} s`;
+  };
+  worker.postMessage({ type: "synth", id, voice: v.name, text, lang: v.lang, seed: 0 });
+};
+</script>
+</main></body>
+</html>
